@@ -1,0 +1,181 @@
+name: Native release
+
+# Follows palermostest25/t3code-docker: its upstream-sync Action merges the
+# latest T3 Code changes with this fork's additions into its main branch, and
+# its build workflow tests every commit there. Every six hours this picks the
+# newest main commit whose unit tests passed, builds the native bundle from it for
+# Debian 12 and 13, runs the migration/update end-to-end test on each, and
+# publishes a release. Installed machines pick that up with their daily
+# t3code-update.timer.
+#
+# A push here (installer or build changes) releases the same source again with
+# the new installer.
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  push:
+    branches: [main]
+    paths: [install.sh, scripts/**, tests/**, .github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: t3code-docker commit, tag or branch to build (empty = newest main commit whose build passed)
+        type: string
+        default: ''
+      force:
+        description: Build and publish even if this release already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: native-release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: palermostest25/t3code-docker
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Choose the source commit and release tag
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SOURCE_REF:-}" ]; then
+            sha=$(gh api "repos/$SOURCE_REPO/commits/$SOURCE_REF" --jq .sha)
+          else
+            # The newest main commit whose unit tests (the build workflow's
+            # lint job) passed. The Docker image jobs also drive live agent
+            # sign-ins; those are not a gate for the native bundle, which
+            # gets its own end-to-end test below.
+            sha=
+            for run in $(gh api "repos/$SOURCE_REPO/actions/workflows/build.yml/runs?branch=main&event=push&per_page=20" \
+                --jq '.workflow_runs[] | "\(.id):\(.head_sha)"'); do
+              lint=$(gh api "repos/$SOURCE_REPO/actions/runs/${run%%:*}/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "lint")][0].conclusion // empty')
+              if [ "$lint" = success ]; then sha=${run#*:}; break; fi
+            done
+          fi
+          [ -n "$sha" ] || { echo "No tested t3code-docker commit found." >&2; exit 1; }
+          date=$(gh api "repos/$SOURCE_REPO/commits/$sha" --jq '.commit.committer.date' | cut -c1-10 | tr -d -)
+          tag="native-$date-${sha:0:7}-${GITHUB_SHA:0:7}"
+          build=true
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > /dev/null 2>&1 && [ "$FORCE" != true ]; then
+            build=false
+            echo "$tag is already released."
+          fi
+          echo "Source $SOURCE_REPO@$sha -> $tag (build: $build)"
+          { echo "sha=$sha"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  runtime:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 90
+    steps:
+      - name: Build tools
+        run: |
+          apt-get -o Acquire::Retries=8 update
+          apt-get install -y --no-install-recommends ca-certificates curl wget git git-lfs build-essential python3 python3-dev \
+            xz-utils unzip zip jq gnupg file procps rsync gzip
+      - uses: actions/checkout@v4
+        with:
+          path: web
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+      - name: Build the patched T3 Code runtime
+        env:
+          BUNDLE_TAG: ${{ needs.plan.outputs.tag }}
+          RUNTIME_ONLY: '1'
+        run: bash web/scripts/build-bundle.sh src out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime
+          path: out/runtime-*.tar.gz
+          retention-days: 3
+
+  bundle:
+    needs: [plan, runtime]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        codename: [bookworm, trixie]
+    container:
+      image: debian:${{ matrix.codename }}
+      # The end-to-end test bind-mounts /home/t3dev and /workspace.
+      options: --privileged
+    timeout-minutes: 120
+    steps:
+      - name: Build tools
+        run: |
+          apt-get -o Acquire::Retries=8 update
+          apt-get install -y --no-install-recommends ca-certificates curl git jq python3 rsync gzip xz-utils
+      - uses: actions/checkout@v4
+        with:
+          path: web
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.plan.outputs.sha }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime
+          path: runtime-archive
+      - name: Build the bundle
+        env:
+          BUNDLE_TAG: ${{ needs.plan.outputs.tag }}
+          SOURCE_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p runtime
+          tar -xzf runtime-archive/runtime-*.tar.gz -C runtime
+          RUNTIME_DIR="$PWD/runtime" bash web/scripts/build-bundle.sh src out
+      - name: Migrate a Docker deployment, update and roll back (end to end)
+        run: bash web/tests/e2e-migrate.sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.codename }}
+          path: out/t3code-native-*
+          retention-days: 3
+
+  release:
+    needs: [plan, bundle]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          notes="Native T3 Code built from [$SOURCE_REPO@${SHA:0:7}](https://github.com/$SOURCE_REPO/commit/$SHA) with installer ${GITHUB_SHA:0:7}.
+
+          Installed machines update to this automatically (daily, 4am local). To update now: \`/usr/local/lib/t3code-native/install.sh update\`"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2> /dev/null || true
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes "$notes" --latest
