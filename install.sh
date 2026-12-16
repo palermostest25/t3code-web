@@ -175,7 +175,7 @@ install_packages() {
   apt-get -o Acquire::Retries=8 update < /dev/null
   # shellcheck disable=SC2046 # one package name per line
   apt-get install -y --no-install-recommends $(grep -E '^[a-z0-9][a-z0-9.+-]+$' "$list") \
-    sudo rsync openssl jq curl libatomic1 < /dev/null
+    sudo rsync openssl jq curl libatomic1 procps < /dev/null
   if ! command -v gh > /dev/null; then
     install -d -m 0755 /etc/apt/keyrings
     curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
@@ -187,8 +187,14 @@ install_packages() {
   fi
   ln -sf "$(command -v fdfind)" /usr/local/bin/fd
   ln -sf "$(command -v batcat)" /usr/local/bin/bat
-  git lfs install --system > /dev/null
+  # Outside any repository: run in one, git-lfs also wants to write its hooks.
+  (cd / && git lfs install --system > /dev/null)
   update-ca-certificates > /dev/null
+}
+
+# The live (not zombie) processes a user owns, as "PID COMMAND".
+live_procs() {
+  ps -o pid=,stat=,comm= -u "$1" 2> /dev/null | awk '$2 !~ /^Z/ {print $1, $3}'
 }
 
 # What the Dockerfile set up outside the bundle's own files.
@@ -533,8 +539,9 @@ migrate() {
   # A stock T3's user manager would keep t3dev busy and block the rename.
   if [[ -e /var/lib/systemd/linger/t3dev ]]; then note LINGER 1; loginctl disable-linger t3dev; fi
   systemctl stop "user@$uid.service" 2> /dev/null || true
-  for _ in {1..10}; do pgrep -u "$uid" > /dev/null || break; sleep 1; done
-  ! pgrep -u "$uid" > /dev/null || fail "Processes still run as t3dev: $(pgrep -a -u "$uid" | head -n 3)"
+  # Zombies own nothing and cannot be killed; only live processes block it.
+  for _ in {1..10}; do [[ -z $(live_procs "$uid") ]] && break; sleep 1; done
+  [[ -z $(live_procs "$uid") ]] || fail "Processes still run as t3dev: $(live_procs "$uid" | head -n 3)"
   group=$(getent group "$gid" | cut -d: -f1)
   # Each step is journaled before it runs; the rollback checks what is
   # actually there, so a power cut between the two is still undone.

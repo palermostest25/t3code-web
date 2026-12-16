@@ -28,6 +28,11 @@ on:
         type: boolean
         default: false
 
+# Debian 12's sh is a dash without pipefail.
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: write
 
