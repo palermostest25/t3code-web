@@ -172,6 +172,8 @@ install_packages() {
   local list=$1
   log 'installing OS packages (a few minutes the first time)'
   export DEBIAN_FRONTEND=noninteractive
+  # Finish what a power cut or killed apt left half-installed; apt refuses otherwise.
+  dpkg --configure -a < /dev/null
   apt-get -o Acquire::Retries=8 update < /dev/null
   # shellcheck disable=SC2046 # one package name per line
   apt-get install -y --no-install-recommends $(grep -E '^[a-z0-9][a-z0-9.+-]+$' "$list") \
