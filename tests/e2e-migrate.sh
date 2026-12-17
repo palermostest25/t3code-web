@@ -251,4 +251,31 @@ run "$LOGS/off.log" update_native 1 0 ''
 grep -q 'automatic updates are off' "$LOGS/off.log" || die 'auto-update off was ignored'
 rm -f /etc/t3code/no-auto-update
 pass 'automatic updates can be turned off'
+# --- 5. Setup's Update now: a request file that root's updater answers ------------------
+U=/var/lib/t3code-update
+[[ $(stat -c '%a %U %G' "$U/request") == '730 root t3' ]] || die "the request folder is $(stat -c '%a %U %G' "$U/request"), not 730 root t3"
+[[ -f /etc/systemd/system/t3code-update-request.path ]] && grep -q "PathExistsGlob=$U/request/\*" /etc/systemd/system/t3code-update-request.path ||
+  die 'the request path unit is missing'
+jq -e '.phase == "failed" and .installed == "native-v2" and (.message | test("rolled back"))' "$U/status.json" > /dev/null ||
+  die "the report after the broken update is wrong: $(cat "$U/status.json")"
+setup_api() { curl -fsS --max-time 10 -H "x-t3-setup-key: $KEY" -H 'content-type: application/json' "$@"; }
+setup_api http://127.0.0.1:3774/status | jq -e '.nativeUpdate.installed == "native-v2" and .nativeUpdate.canRequest and .nativeUpdate.phase == "failed"' > /dev/null ||
+  die "Setup does not show the native release: $(setup_api http://127.0.0.1:3774/status | jq -c .nativeUpdate)"
+publish native-v1
+setup_api -X POST -d '{}' http://127.0.0.1:3774/native/check > /dev/null || die 'Setup could not ask for a check'
+[[ $(stat -c %U "$U/request/check" 2> /dev/null) == t3 ]] || die 'Setup (as t3) left no check request'
+runuser -u t3 -- ls "$U/request" > /dev/null 2>&1 && die 't3 can list the request folder'
+run "$LOGS/serve-check.log" serve_requests
+[[ ! -e $U/request/check ]] || die 'the check request was not removed'
+jq -e '.phase == "available" and .latest == "native-v1" and .installed == "native-v2"' "$U/status.json" > /dev/null ||
+  die "after the check: $(cat "$U/status.json")"
+setup_api -X POST -d '{}' http://127.0.0.1:3774/native/update > /dev/null || die 'Setup could not ask for an update'
+run "$LOGS/serve-update.log" serve_requests; rc=$?
+(( rc == 0 )) || { tail -30 "$LOGS/serve-update.log"; die 'the requested update failed'; }
+expect_running native-v1
+jq -e '.phase == "updated" and .installed == "native-v1"' "$U/status.json" > /dev/null || die "after the update: $(cat "$U/status.json")"
+for _ in {1..30}; do setup_api http://127.0.0.1:3774/status > "$E/status.json" 2> /dev/null && break; sleep 1; done
+jq -e '.nativeUpdate.phase == "updated" and .nativeUpdate.installed == "native-v1"' "$E/status.json" > /dev/null ||
+  die "Setup does not show the update: $(jq -c .nativeUpdate "$E/status.json")"
+pass "Setup's Update now asks root's updater, which checks, updates and reports back"
 printf 'ALL PASSED on Debian %s (logs in %s)\n' "$codename" "$LOGS"

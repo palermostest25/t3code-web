@@ -56,8 +56,15 @@ The Native release Action builds from the newest commit on t3code-docker's
 back) on each before publishing. On the machine, an update that does not come
 back up is undone automatically.
 
+Or from any browser or phone: **Setup → Updates → This server → Update now**
+(Check looks for a new release first). Setup runs as the `t3` user, so it
+only leaves a request in `/var/lib/t3code-update/request`; root's
+`t3code-update-request.path` runs the same updater as the nightly timer and
+reports back to the page.
+
 ```sh
 /usr/local/lib/t3code-native/install.sh update            # now
+/usr/local/lib/t3code-native/install.sh check             # is there a newer release?
 /usr/local/lib/t3code-native/install.sh auto-update off   # stop the nightly update
 /usr/local/lib/t3code-native/install.sh status
 journalctl -u t3code -f                                    # logs
@@ -71,4 +78,5 @@ journalctl -u t3code -f                                    # logs
 | `/etc/t3code` | `t3code.env` and `access.env` (settings and secrets, root only) |
 | `/opt/t3*`, `/usr/local/...` | the T3 Code files, replaced by updates |
 | `/var/lib/t3code-native` | installed release, migration records |
-| `t3code.service`, `t3code-access.service`, `t3code-update.timer` | the systemd units |
+| `/var/lib/t3code-update` | what Setup's Updates page shows, and its update requests |
+| `t3code.service`, `t3code-access.service`, `t3code-update.timer`, `t3code-update-request.path` | the systemd units |

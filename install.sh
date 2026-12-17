@@ -33,9 +33,16 @@ services_dir=/var/lib/t3code/services
 docker_root=${T3_DOCKER_DEPLOYMENT:-/opt/denby-t3}
 journal=$state/migration.env
 keep=/root/t3-migration
+# What Setup's Updates page reads (status.json) and where it asks for a check
+# or an update (request/, writable by t3's group, watched by a path unit).
+updates=/var/lib/t3code-update
 
 log() { printf '[t3-native] %s\n' "$*" >&2; }
-fail() { printf '[t3-native] ERROR: %s\n' "$*" >&2; exit 1; }
+fail() {
+  printf '[t3-native] ERROR: %s\n' "$*" >&2
+  if [[ ${reporting:-0} == 1 ]]; then report failed "$*"; fi
+  exit 1
+}
 env_get() { sed -n "s/^$2=\"\\(.*\\)\"\$/\\1/p" "$1" 2> /dev/null | tail -n 1; }
 gib_free() { df --output=avail -k "$1" | tail -n 1 | awk '{ printf "%d", $1 / 1048576 }'; }
 
@@ -217,6 +224,60 @@ prepare_host() {
   # T3's services reach the host under this name, as they did from Docker.
   grep -qE '^[^#]*[[:space:]]host\.docker\.internal([[:space:]]|$)' /etc/hosts ||
     printf '127.0.0.1 host.docker.internal\n' >> /etc/hosts
+}
+
+# report PHASE [MESSAGE]: what Setup's Updates page shows. PHASE is checking,
+# current, available, updating, updated or failed. The newest release and when
+# it was checked carry over from the last report unless this run found them.
+report() {
+  [[ -d $updates ]] || return 0
+  local tmp latest=${report_latest:-} checked=${report_checked:-}
+  [[ -n $latest ]] || latest=$(jq -r '.latest // empty' "$updates/status.json" 2> /dev/null || true)
+  [[ -n $checked ]] || checked=$(jq -r '.checkedAt // empty' "$updates/status.json" 2> /dev/null || true)
+  tmp=$(mktemp "$updates/.status.XXXXXX") || return 0
+  if jq -n --arg phase "$1" --arg message "${2:-}" --arg installed "$(cat "$state/installed-tag" 2> /dev/null || true)" \
+    --arg latest "$latest" --arg checkedAt "$checked" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson autoUpdate "$([[ -e $conf/no-auto-update ]] && echo false || echo true)" \
+    '{phase: $phase, message: $message, installed: $installed, latest: $latest, checkedAt: $checkedAt, at: $at, autoUpdate: $autoUpdate}
+      | with_entries(select(.value != ""))' > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$updates/status.json"; then
+    return 0
+  fi
+  rm -f "$tmp"
+}
+
+last_phase() { jq -r '.phase // "unchecked"' "$updates/status.json" 2> /dev/null || echo unchecked; }
+
+# Setup runs as t3, so it cannot update anything itself. It creates
+# $updates/request/check or .../update; the path unit then runs serve-requests
+# as root, which installs only this repository's own published releases.
+write_update_units() {
+  local group
+  group=$(id -gn t3 2> /dev/null) || return 0
+  install -d -m 0755 "$updates"
+  install -d -m 0730 -o root -g "$group" "$updates/request"
+  cat > "$units/t3code-update-request.path" <<EOF
+[Unit]
+Description=Update requests from T3 Code's Setup page
+[Path]
+PathExistsGlob=$updates/request/*
+Unit=t3code-update-request.service
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > "$units/t3code-update-request.service" <<EOF
+[Unit]
+Description=Answer an update request from T3 Code's Setup page
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=$libdir/install.sh serve-requests
+EOF
+  systemctl daemon-reload
+  systemctl enable t3code-update-request.path > /dev/null 2>&1 || true
+  systemctl start t3code-update-request.path > /dev/null 2>&1 || true
+  [[ -f $updates/status.json ]] || report unchecked
 }
 
 # write_units MOUNTS ACCESS
@@ -451,7 +512,9 @@ rollback_migration() {
   if noted RENAMED_GROUP && getent group t3 > /dev/null && ! getent group t3dev > /dev/null; then groupmod -n t3dev t3; fi
   if noted LINGER; then loginctl enable-linger t3dev || true; fi
   rm -f "$units/t3code.service" "$units/t3code-access.service" "$units/workspace.mount" "$units/home-t3dev.mount" \
-    "$units/t3code-update.service" "$units/t3code-update.timer" "$conf/t3code.env" "$conf/access.env"
+    "$units/t3code-update.service" "$units/t3code-update.timer" "$units/t3code-update-request.path" \
+    "$units/t3code-update-request.service" "$conf/t3code.env" "$conf/access.env"
+  rm -rf "$updates"
   systemctl daemon-reload
   dc up -d
   mv "$journal" "$state/migration-rolled-back-$(date +%s).env"
@@ -560,6 +623,7 @@ migrate() {
   fi
   prepare_host "$uid" "$gid"
   write_units "$mounts" 1
+  write_update_units
   if [[ $mounts == 1 ]]; then systemctl enable --now home-t3dev.mount workspace.mount; fi
   systemctl enable --now t3code.service t3code-access.service
   verify_native
@@ -612,6 +676,7 @@ fresh_install() {
     chmod 0600 "$conf/access.env"
   fi
   write_units 0 "$access"
+  write_update_units
   systemctl enable --now t3code.service
   [[ $access == 0 ]] || systemctl enable --now t3code-access.service
   verify_native || fail 'T3 Code did not come up; see: journalctl -u t3code'
@@ -631,18 +696,24 @@ update_native() {
   local auto=$1 force=$2 tag=$3 json latest previous=$state/previous
   require_root_systemd
   [[ -f $conf/image.env && -f $units/t3code.service ]] || fail 'T3 Code is not installed natively here.'
+  write_update_units
   if [[ $auto == 1 && -e $conf/no-auto-update ]]; then log 'automatic updates are off'; return 0; fi
   need_tools
+  reporting=1
+  report checking
   if [[ -z $tag ]]; then
     json=$(release_json) || fail "Could not reach $REPO's releases."
     latest=$(jq -er .tag_name <<<"$json") || fail 'The latest release has no tag.'
+    report_latest=$latest report_checked=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   else
     latest=$tag
   fi
   if [[ $latest == "$(cat "$state/installed-tag" 2> /dev/null)" && $force != 1 ]]; then
     log "Already up to date ($latest)."
+    report current
     return 0
   fi
+  report updating "Installing $latest. T3 Code restarts near the end."
   (( $(gib_free /) >= 4 )) || fail "Needs 4 GiB free on / to update safely; $(gib_free /) GiB is free. Nothing was changed."
   stage_bundle "$latest"
   if ! cmp -s "$state/staging/.bundle/packages.txt" "$libdir/packages.txt"; then
@@ -656,6 +727,7 @@ update_native() {
   if apply_bundle "$state/staging" && restart_t3 && verify_native; then
     rm -rf "$state/staging" "$previous"
     log "Updated to $latest."
+    report updated "Updated to $latest."
     return 0
   fi
   log 'the new version did not come up; putting the previous one back'
@@ -680,6 +752,38 @@ remove_docker() {
   log "$docker_root keeps its .env and backups; $keep keeps what the container had installed."
 }
 
+check_native() {
+  local json
+  require_root_systemd
+  [[ -f $conf/image.env ]] || fail 'T3 Code is not installed natively here.'
+  need_tools
+  reporting=1
+  report checking
+  json=$(release_json) || fail "Could not reach $REPO's releases."
+  report_latest=$(jq -er .tag_name <<<"$json") || fail 'The latest release has no tag.'
+  report_checked=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if [[ $report_latest == "$(cat "$state/installed-tag" 2> /dev/null)" ]]; then
+    report current
+    log "Up to date ($report_latest)."
+  else
+    report available
+    log "$report_latest is available."
+  fi
+}
+
+# Answers what Setup asked for: an update wins over a check. The request files
+# go first, so the path unit does not start this again for the same request.
+serve_requests() {
+  local want=''
+  [[ -e $updates/request/check ]] && want=check
+  [[ -e $updates/request/update ]] && want=update
+  find "$updates/request" -mindepth 1 -delete 2> /dev/null || true
+  case $want in
+    update) update_native 0 0 '' ;;
+    check) check_native ;;
+  esac
+}
+
 status() {
   systemctl --no-pager --lines=0 status t3code.service t3code-access.service t3code-update.timer 2> /dev/null || true
   if [[ -f $state/installed-tag ]]; then log "installed: $(cat "$state/installed-tag")"; fi
@@ -699,13 +803,15 @@ main() {
       update_native "$auto" "$force" "$tag" ;;
     auto-update)
       case ${2:-} in
-        on) rm -f "$conf/no-auto-update"; systemctl enable --now t3code-update.timer; log 'daily updates on' ;;
-        off) touch "$conf/no-auto-update"; systemctl disable --now t3code-update.timer; log 'daily updates off' ;;
+        on) rm -f "$conf/no-auto-update"; systemctl enable --now t3code-update.timer; report "$(last_phase)"; log 'daily updates on' ;;
+        off) touch "$conf/no-auto-update"; systemctl disable --now t3code-update.timer; report "$(last_phase)"; log 'daily updates off' ;;
         *) fail 'Use auto-update on or auto-update off.' ;;
       esac ;;
     remove-docker) remove_docker ;;
+    check) check_native ;;
+    serve-requests) serve_requests ;;
     status) status ;;
-    *) fail 'Use migrate, rollback-migration, install, update [TAG], auto-update on|off, remove-docker or status.' ;;
+    *) fail 'Use migrate, rollback-migration, install, update [TAG], check, auto-update on|off, remove-docker or status.' ;;
   esac
 }
 
