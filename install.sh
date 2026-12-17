@@ -410,13 +410,25 @@ check_access() {
     [[ $code == 401 ]] && return 0
     sleep 2
   done
+  # Say what answered, so the failure explains itself.
+  [[ $code == 000 ]] && code=''
+  log "a request for $host to the Access proxy at $addr:${port:-<no ACCESS_LISTEN_PORT>} got ${code:-no answer}; it must get 401 (sign in)"
+  case $code in
+    '') log 'nothing answered there' ;;
+    403) log "whatever answers there refused $host, so it is not the Access proxy running with $conf/access.env" ;;
+    *) log 'something other than the Access proxy may be answering there' ;;
+  esac
+  if [[ -n $port ]] && command -v ss > /dev/null; then
+    log "listening on port $port:"; ss -ltnpH "sport = :$port" >&2 || true
+  fi
   return 1
 }
 
 verify_native() {
   wait_for_t3 || { log 'T3 Code did not come up'; journalctl -u t3code --no-pager -n 40 >&2 || true; return 1; }
   if [[ -f $units/t3code-access.service ]]; then
-    check_access || { log 'the Access proxy check failed'; journalctl -u t3code-access --no-pager -n 20 >&2 || true; return 1; }
+    # 2: T3 Code itself is up and only the Access proxy check fails.
+    check_access || { log 'the Access proxy check failed'; journalctl -u t3code-access --no-pager -n 20 >&2 || true; return 2; }
   fi
   log 'T3 Code is up'
 }
@@ -720,14 +732,33 @@ update_native() {
     install_packages "$state/staging/.bundle/packages.txt"
   fi
   check_bundle "$state/staging"
+  # An Access proxy check that already fails says nothing about the new
+  # version, so then only T3 Code itself decides whether the update worked.
+  local access_ok=1 rc=1
+  if [[ -f $units/t3code-access.service ]] && systemctl is-active --quiet t3code.service; then
+    log 'checking the Access proxy before updating'
+    if ! check_access; then
+      access_ok=0
+      log "the Access proxy check already fails on the installed version; updating anyway, and judging $latest on T3 Code alone"
+    fi
+  fi
   log "updating $(cat "$state/installed-tag" 2> /dev/null || echo '?') -> $latest"
   backup_installed "$previous" || fail 'Could not keep a copy of the installed version. Nothing was changed.'
   systemctl stop t3code-access.service 2> /dev/null || true
   systemctl stop t3code.service
-  if apply_bundle "$state/staging" && restart_t3 && verify_native; then
+  if apply_bundle "$state/staging" && restart_t3; then
+    rc=0
+    verify_native || rc=$?
+  fi
+  if [[ $rc == 0 || ( $rc == 2 && $access_ok == 0 ) ]]; then
     rm -rf "$state/staging" "$previous"
-    log "Updated to $latest."
-    report updated "Updated to $latest."
+    if [[ $rc == 2 ]]; then
+      log "Updated to $latest. T3 Code is up, but the Access proxy check still fails, as it did before; the lines above say what answered."
+      report updated "Updated to $latest. The Access proxy check fails, as it did before this update."
+    else
+      log "Updated to $latest."
+      report updated "Updated to $latest."
+    fi
     return 0
   fi
   log 'the new version did not come up; putting the previous one back'
@@ -735,7 +766,13 @@ update_native() {
   systemctl stop t3code.service
   apply_bundle "$previous" || fail "Could not restore the previous version; it is kept in $previous."
   restart_t3
-  verify_native || fail 'The previous version did not come back either; see: journalctl -u t3code'
+  rc=0
+  verify_native || rc=$?
+  if [[ $rc == 2 ]]; then
+    rm -rf "$state/staging" "$previous"
+    fail "Update to $latest rolled back. T3 Code is running $(cat "$state/installed-tag"), but its Access proxy check fails on that version too, so the cause is this machine's Access settings ($conf/access.env), not the release. See the lines above."
+  fi
+  [[ $rc == 0 ]] || fail 'The previous version did not come back either; see: journalctl -u t3code'
   rm -rf "$state/staging" "$previous"
   fail "Update to $latest rolled back; $(cat "$state/installed-tag") is running."
 }

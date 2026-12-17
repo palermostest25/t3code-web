@@ -278,4 +278,22 @@ for _ in {1..30}; do setup_api http://127.0.0.1:3774/status > "$E/status.json" 2
 jq -e '.nativeUpdate.phase == "updated" and .nativeUpdate.installed == "native-v1"' "$E/status.json" > /dev/null ||
   die "Setup does not show the update: $(jq -c .nativeUpdate "$E/status.json")"
 pass "Setup's Update now asks root's updater, which checks, updates and reports back"
+
+# --- 6. an Access check that already fails before the update ------------------------------
+# The update cannot be blamed for it: a good release stays, a broken one still rolls back.
+export FAIL_ACCESS=1
+publish native-v2
+run "$LOGS/preaccess.log" update_native 1 0 ''; rc=$?
+(( rc == 0 )) || { tail -30 "$LOGS/preaccess.log"; die 'an update was undone for an Access check that already failed'; }
+grep -q 'already fails on the installed version' "$LOGS/preaccess.log" || die 'the update did not check Access first'
+expect_running native-v2
+jq -e '.phase == "updated" and (.message | test("Access proxy check fails"))' "$U/status.json" > /dev/null ||
+  die "status after the update: $(cat "$U/status.json")"
+publish native-v3
+run "$LOGS/preaccess-broken.log" update_native 1 0 ''; rc=$?
+(( rc != 0 )) || die 'a broken update reported success'
+grep -q "this machine's Access settings" "$LOGS/preaccess-broken.log" || { tail -30 "$LOGS/preaccess-broken.log"; die 'the rollback did not name the Access settings'; }
+unset FAIL_ACCESS
+expect_running native-v2
+pass 'an Access check that already failed neither blocks an update nor hides a broken one'
 printf 'ALL PASSED on Debian %s (logs in %s)\n' "$codename" "$LOGS"
